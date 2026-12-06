@@ -761,7 +761,8 @@ fn writeBytesFile(allocator: std.mem.Allocator, path: []const u8, bytes: []const
 }
 
 fn readConfigFile(allocator: std.mem.Allocator, path: []const u8) !ConfigFile {
-    const bytes = try std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
+    // A size hint avoids statx on older router kernels; the 1 MiB read limit still applies.
+    const bytes = try std.fs.cwd().readFileAllocOptions(allocator, path, 1024 * 1024, 4096, .of(u8), null);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
     const root = parsed.value;
     if (root != .object) return error.InvalidConfig;
