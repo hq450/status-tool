@@ -1233,6 +1233,9 @@ fn runServeCommand(allocator: std.mem.Allocator, argv: []const [:0]u8) !void {
 
 fn runClientCommand(allocator: std.mem.Allocator, argv: []const [:0]u8) !void {
     const opts = try parseClientOptions(argv);
+    // The peer can reply and close as soon as it reads the command.
+    const request = try std.mem.concat(allocator, u8, &.{ opts.command, "\n" });
+    defer allocator.free(request);
     var attempt: usize = 0;
     while (attempt < 2) : (attempt += 1) {
         var stream = std.net.connectUnixSocket(opts.socket_path) catch |err| {
@@ -1244,14 +1247,7 @@ fn runClientCommand(allocator: std.mem.Allocator, argv: []const [:0]u8) !void {
         };
         defer stream.close();
 
-        stream.writeAll(opts.command) catch |err| {
-            if (err == error.BrokenPipe and attempt == 0) {
-                std.Thread.sleep(200 * std.time.ns_per_ms);
-                continue;
-            }
-            return err;
-        };
-        stream.writeAll("\n") catch |err| {
+        stream.writeAll(request) catch |err| {
             if (err == error.BrokenPipe and attempt == 0) {
                 std.Thread.sleep(200 * std.time.ns_per_ms);
                 continue;
