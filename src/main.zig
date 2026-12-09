@@ -75,7 +75,7 @@ const ProbeSeries = struct {
         self.opened = if (self.spec.mode == .direct)
             try openDirectStream(self.allocator, self.parsed, self.spec.family, self.spec.timeout_ms)
         else
-            try openSocks5Stream(self.allocator, self.parsed, self.spec.proxy orelse return ProbeError.MissingProxy, self.spec.timeout_ms);
+            try openSocks5Stream(self.allocator, self.parsed, self.spec.family, self.spec.proxy orelse return ProbeError.MissingProxy, self.spec.timeout_ms);
     }
 };
 
@@ -463,8 +463,15 @@ fn readExact(stream: std.net.Stream, buf: []u8) !void {
     }
 }
 
-fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, proxy_text: []const u8, timeout_ms: u32) !OpenedStream {
-    const proxy = try parseProxyEndpoint(proxy_text);
+fn openSocks5AddressStream(
+    allocator: std.mem.Allocator,
+    proxy: ProxyEndpoint,
+    proxy_text: []const u8,
+    target_addr: ?std.net.Address,
+    host: []const u8,
+    port: u16,
+    timeout_ms: u32,
+) !OpenedStream {
     var opened = try openDirectStream(allocator, .{
         .raw = proxy_text,
         .host = proxy.host,
@@ -480,13 +487,27 @@ fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, proxy_text:
     if (greeting[0] != 0x05) return ProbeError.SocksVersion;
     if (greeting[1] != 0x00) return ProbeError.SocksAuth;
 
-    if (parsed.host.len > 255) return ProbeError.InvalidProxy;
     var request: std.ArrayList(u8) = .empty;
     defer request.deinit(allocator);
-    try request.appendSlice(allocator, &[_]u8{ 0x05, 0x01, 0x00, 0x03, @intCast(parsed.host.len) });
-    try request.appendSlice(allocator, parsed.host);
-    try request.append(allocator, @intCast((parsed.port >> 8) & 0xff));
-    try request.append(allocator, @intCast(parsed.port & 0xff));
+    if (target_addr) |addr| {
+        switch (addr.any.family) {
+            std.posix.AF.INET => {
+                try request.appendSlice(allocator, &[_]u8{ 0x05, 0x01, 0x00, 0x01 });
+                try request.appendSlice(allocator, std.mem.asBytes(&addr.in.sa.addr));
+            },
+            std.posix.AF.INET6 => {
+                try request.appendSlice(allocator, &[_]u8{ 0x05, 0x01, 0x00, 0x04 });
+                try request.appendSlice(allocator, &addr.in6.sa.addr);
+            },
+            else => return ProbeError.NoAddressMatchedFamily,
+        }
+    } else {
+        if (host.len > 255) return ProbeError.InvalidProxy;
+        try request.appendSlice(allocator, &[_]u8{ 0x05, 0x01, 0x00, 0x03, @intCast(host.len) });
+        try request.appendSlice(allocator, host);
+    }
+    try request.append(allocator, @intCast((port >> 8) & 0xff));
+    try request.append(allocator, @intCast(port & 0xff));
     try writeAll(opened.stream, request.items);
 
     var header: [4]u8 = undefined;
@@ -515,8 +536,37 @@ fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, proxy_text:
     }
 
     allocator.free(opened.remote_addr);
-    opened.remote_addr = try std.fmt.allocPrint(allocator, "{s}:{d}", .{ proxy.host, proxy.port });
+    opened.remote_addr = if (target_addr) |addr|
+        try addressToOwnedString(allocator, addr)
+    else
+        try std.fmt.allocPrint(allocator, "{s}:{d}", .{ proxy.host, proxy.port });
     return opened;
+}
+
+fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, family: Family, proxy_text: []const u8, timeout_ms: u32) !OpenedStream {
+    const proxy = try parseProxyEndpoint(proxy_text);
+    if (family == .auto) {
+        return openSocks5AddressStream(allocator, proxy, proxy_text, null, parsed.host, parsed.port, timeout_ms);
+    }
+
+    const list = try std.net.getAddressList(allocator, parsed.host, parsed.port);
+    defer list.deinit();
+
+    var last_err: ?anyerror = null;
+    var timer = try std.time.Timer.start();
+    for (list.addrs) |addr| {
+        if (!addressFamilyMatches(addr, family)) continue;
+        const elapsed_ms: u32 = @intCast(@min(timer.read() / std.time.ns_per_ms, std.math.maxInt(u32)));
+        if (elapsed_ms >= timeout_ms) break;
+        const remaining_ms = timeout_ms - elapsed_ms;
+        return openSocks5AddressStream(allocator, proxy, proxy_text, addr, parsed.host, parsed.port, remaining_ms) catch |err| {
+            last_err = err;
+            continue;
+        };
+    }
+
+    if (last_err) |err| return err;
+    return ProbeError.NoAddressMatchedFamily;
 }
 
 fn readHttpResponseHead(allocator: std.mem.Allocator, stream: std.net.Stream) ![]u8 {
@@ -1027,12 +1077,14 @@ fn buildFancyssProbeSpecs(allocator: std.mem.Allocator, opts: DaemonOptions) ![]
         .attempts = 1,
         .timeout_ms = 3000,
     });
+    const foreign_proxy = opts.foreign_proxy orelse "socks5://127.0.0.1:23456";
     if (opts.proxy_ipv6) {
         try list.append(allocator, .{
             .name = "foreign4",
             .url = foreign_url,
             .family = .ipv4,
-            .mode = .direct,
+            .mode = .socks5,
+            .proxy = foreign_proxy,
             .warmup = 1,
             .attempts = 2,
             .timeout_ms = 3000,
@@ -1041,7 +1093,8 @@ fn buildFancyssProbeSpecs(allocator: std.mem.Allocator, opts: DaemonOptions) ![]
             .name = "foreign6",
             .url = foreign_url,
             .family = .ipv6,
-            .mode = .direct,
+            .mode = .socks5,
+            .proxy = foreign_proxy,
             .warmup = 1,
             .attempts = 2,
             .timeout_ms = 3000,
@@ -1050,9 +1103,9 @@ fn buildFancyssProbeSpecs(allocator: std.mem.Allocator, opts: DaemonOptions) ![]
         try list.append(allocator, .{
             .name = "foreign4",
             .url = foreign_url,
-            .family = .ipv4,
+            .family = .auto,
             .mode = .socks5,
-            .proxy = opts.foreign_proxy orelse "socks5://127.0.0.1:23456",
+            .proxy = foreign_proxy,
             .warmup = 1,
             .attempts = 2,
             .timeout_ms = 3000,
