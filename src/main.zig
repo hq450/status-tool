@@ -416,6 +416,27 @@ fn addressFamilyMatches(addr: std.net.Address, family: Family) bool {
     };
 }
 
+const MonotonicTimer = struct {
+    start_ns: i128,
+
+    fn start() MonotonicTimer {
+        return .{ .start_ns = nowNs() };
+    }
+
+    fn read(self: MonotonicTimer) u64 {
+        const cur = nowNs();
+        return if (cur > self.start_ns) @intCast(cur - self.start_ns) else 0;
+    }
+
+    fn nowNs() i128 {
+        if (comptime @import("builtin").os.tag == .linux) {
+            const ts = std.posix.clock_gettime(std.posix.CLOCK.MONOTONIC) catch return std.time.nanoTimestamp();
+            return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+        }
+        return std.time.nanoTimestamp();
+    }
+};
+
 fn addressToOwnedString(allocator: std.mem.Allocator, addr: std.net.Address) ![]const u8 {
     return try std.fmt.allocPrint(allocator, "{f}", .{addr});
 }
@@ -425,7 +446,7 @@ fn openDirectStream(allocator: std.mem.Allocator, parsed: ParsedUrl, family: Fam
     defer list.deinit();
 
     var last_err: ?anyerror = null;
-    var timer = try std.time.Timer.start();
+    var timer = MonotonicTimer.start();
     for (list.addrs) |addr| {
         if (!addressFamilyMatches(addr, family)) continue;
         const elapsed_ms: u32 = @intCast(@min(timer.read() / std.time.ns_per_ms, std.math.maxInt(u32)));
@@ -554,7 +575,7 @@ fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, family: Fam
     defer list.deinit();
 
     var last_err: ?anyerror = null;
-    var timer = try std.time.Timer.start();
+    var timer = MonotonicTimer.start();
     for (list.addrs) |addr| {
         if (!addressFamilyMatches(addr, family)) continue;
         const elapsed_ms: u32 = @intCast(@min(timer.read() / std.time.ns_per_ms, std.math.maxInt(u32)));
@@ -620,7 +641,7 @@ const StreamAttemptOutcome = struct {
 };
 
 fn doSingleAttemptOnStream(allocator: std.mem.Allocator, arena: std.mem.Allocator, spec: ProbeSpec, parsed: ParsedUrl, opened: *OpenedStream, timeout_ms: u32, close_after: bool) !StreamAttemptOutcome {
-    var timer = try std.time.Timer.start();
+    var timer = MonotonicTimer.start();
     const ua = spec.user_agent orelse "status-tool/" ++ version;
     const request = try std.fmt.allocPrint(
         arena,
